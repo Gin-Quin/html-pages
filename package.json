@@ -1,0 +1,20 @@
+{
+	"name": "@talers/html-pages",
+	"version": "0.5.5",
+	"type": "module",
+	"private": false,
+	"description": "A high-performance utility for splitting HTML content into multiple pages. Perfect for building paginated content viewers, e-readers, or any application that needs to break down large HTML content into manageable page-sized chunks.",
+	"module": "./library/index.ts",
+	"main": "./library/index.ts",
+	"exports": {
+		".": "./library/index.ts",
+		"./*": "./library/*.ts"
+	},
+	"scripts": {
+		"publish": "bun x jsr publish --allow-dirty",
+		"check": "tsc --noEmit"
+	},
+	"devDependencies": {
+		"typescript": "^5.8.3"
+	}
+}

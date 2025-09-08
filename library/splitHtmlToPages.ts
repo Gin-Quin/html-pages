@@ -1,0 +1,225 @@
+import type { HtmlPageSplitterOptions } from "./types";
+import {
+	breakingSpaceCharacters,
+	getUnbreakableSlice,
+	isElement,
+	makeAllParentListElementsTransparent,
+	yieldToMainThread,
+} from "./utilities";
+
+/**
+ * @param html - The HTML string to split.
+ * @param options.container - The container element to use for the split. It's basically one page that is filled until it's full, then it's added to the pages array.
+ * @param options.classes - The classes to add to the container element.
+ */
+export async function* splitHtmlToPages(
+	html: string,
+	options: HtmlPageSplitterOptions = {},
+	signal?: { aborted?: boolean },
+): AsyncGenerator<string> {
+	const maxNumberOfPages = options.maxNumberOfPages ?? Infinity;
+
+	const container = options.container ?? document.createElement("div");
+	container.classList.add(...(options.classes ?? []));
+
+	if (options.container) {
+		container.innerHTML = "";
+	} else {
+		container.style.visibility = "hidden";
+		container.style.position = "fixed";
+		container.style.pointerEvents = "none";
+		document.body.appendChild(container);
+	}
+
+	// Convert the html string to a DOM element.
+	let root: HTMLElement;
+
+	if (options.debugSourceContainer) {
+		options.debugSourceContainer.innerHTML = html;
+		root = options.debugSourceContainer;
+	} else {
+		const parser = new DOMParser();
+		root = parser.parseFromString(html, "text/html").body;
+	}
+
+	// the maximum height of the container is the maximum height of the page.
+	// when the container height is bigger than the page height, we add a new page.
+	const pageHeight = container.clientHeight;
+
+	if (!options.container) {
+		container.style.height = "auto";
+		container.style.maxHeight = "none";
+		container.style.minHeight = `${pageHeight}px`;
+	}
+
+	let pagesCount = 0;
+
+	let source: Node = root;
+	let target: Node = container;
+
+	const waitForDebuggingPurposes = (
+		ms = options.debugWaitingTime ?? 1_000,
+	): Promise<void> | void => {
+		if (options.debug) {
+			return new Promise((resolve) => setTimeout(resolve, ms));
+		}
+	};
+
+	const toNextPage = async () => {
+		container.innerHTML = "";
+		container.innerHTML = "";
+		source = root;
+		target = container;
+		pagesCount += 1;
+		await yieldToMainThread();
+	};
+
+	nextPage: while (source.firstChild) {
+		if (signal?.aborted) {
+			return;
+		}
+
+		while (source.firstChild) {
+			const sourceNode = source.firstChild;
+
+			target.appendChild(sourceNode);
+
+			if (container.clientHeight > pageHeight) {
+				// `sourceNode` must be split
+				// so, first we create an empty clone of it and:
+				// - insert the full node back in the source
+				// - append the empty clone to the target
+				const targetNode = sourceNode.cloneNode(false);
+				targetNode.textContent = "";
+				source.insertBefore(sourceNode, source.firstChild);
+				target.appendChild(targetNode);
+
+				await waitForDebuggingPurposes();
+
+				if (container.clientHeight > pageHeight) {
+					// we're still overflowing even when the node is empty!
+					// this means a clean split: no need to split any text
+					// we remove the empty node from the target and add a new page
+					target.removeChild(targetNode);
+
+					await waitForDebuggingPurposes();
+
+					makeAllParentListElementsTransparent(sourceNode);
+					yield container.innerHTML;
+					await toNextPage();
+
+					if (pagesCount >= maxNumberOfPages) {
+						break nextPage;
+					}
+					continue nextPage;
+				}
+
+				// `sourceNode` is the node where a split should happen
+				// if it's a text node, then we need to find at which position to split it
+				if (sourceNode.nodeType === Node.TEXT_NODE) {
+					const sourceText = sourceNode.textContent ?? "";
+
+					// test if we go over the page height with only the first character
+					targetNode.textContent = sourceText[0];
+					if (container.clientHeight > pageHeight) {
+						// if we do, then we add a new page now
+						target.removeChild(targetNode);
+
+						await waitForDebuggingPurposes();
+
+						makeAllParentListElementsTransparent(sourceNode);
+						yield container.innerHTML;
+						await toNextPage();
+						if (pagesCount >= maxNumberOfPages) {
+							break nextPage;
+						}
+						continue nextPage;
+					}
+
+					// Check if CSS allows word breaking
+					// (If so, the algorithm will look for the exact character that causes the page to overflow)
+					const computedStyle = window.getComputedStyle(
+						targetNode instanceof Element ? targetNode : targetNode.parentElement!,
+					);
+					const { wordBreak, overflowWrap } = computedStyle;
+					console.log("computedStyle", computedStyle);
+					const canBreakWords =
+						wordBreak === "break-all" ||
+						wordBreak === "break-word" ||
+						overflowWrap === "break-word" ||
+						overflowWrap === "anywhere";
+
+					let foundOverflowingSlice = false;
+					let offset = 0;
+					do {
+						const nextOffset =
+							canBreakWords && foundOverflowingSlice
+								? offset + 1
+								: getUnbreakableSlice(sourceText, offset + 1);
+						targetNode.textContent = sourceText.slice(0, nextOffset);
+
+						await waitForDebuggingPurposes();
+
+						if (container.clientHeight > pageHeight) {
+							if (canBreakWords && !foundOverflowingSlice) {
+								foundOverflowingSlice = true;
+								continue;
+							}
+							break;
+						}
+
+						offset = nextOffset;
+					} while (targetNode.textContent.length < sourceText.length);
+
+					// found the offset!
+					if (offset === -1 || offset === sourceText.length) {
+						targetNode.textContent = sourceText;
+						source.removeChild(sourceNode);
+					} else {
+						targetNode.textContent = sourceText.slice(0, offset);
+
+						const isBreakingSpace = breakingSpaceCharacters.includes(sourceText[offset]);
+						sourceNode.textContent =
+							offset === -1 ? sourceText : sourceText.slice(isBreakingSpace ? offset + 1 : offset);
+					}
+
+					makeAllParentListElementsTransparent(sourceNode);
+					yield container.innerHTML;
+					await toNextPage();
+
+					if (pagesCount >= maxNumberOfPages) {
+						break nextPage;
+					}
+					continue nextPage;
+				}
+
+				// else, we continue until we find the deepest non-text node
+				source = sourceNode;
+				target = targetNode;
+			} else {
+				if (isElement(sourceNode) && isElement(source) && source.tagName === "OL") {
+					const start = Number(source.getAttribute("start") ?? "1");
+					source.setAttribute("start", `${start + 1}`);
+				}
+			}
+		}
+
+		// we've reached the end of the HTML
+		if (source !== root) {
+			console.error(
+				"Should never happen: reached the end of the HTML but source is not root. This is most likely a bug.",
+				{ html },
+			);
+		}
+
+		if (container.firstChild) {
+			yield container.innerHTML;
+		}
+
+		break;
+	}
+
+	if (!options.container) {
+		document.body.removeChild(container);
+	}
+}
